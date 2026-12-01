@@ -125,12 +125,39 @@ public static class FcadWriter
             writer.Write(Narrow(p.X - originX));
             writer.Write(Narrow(p.Y - originY));
         }
-        foreach (var line in model.Lines)
+        void WriteLine(FcadLine line)
         {
             WritePoint(line.Start);
             WritePoint(line.End);
             writer.Write(line.Rgba);
             writer.Write(line.Flags);
+        }
+
+        double span = Math.Max(maxX - minX, maxY - minY);
+        if (model.Lines.Count > 50_000 && span > 0)
+        {
+            double t0 = Math.Pow(0.005 * span, 2);
+            double t1 = Math.Pow(0.0005 * span, 2);
+            for (int pass = 0; pass < 3; pass++)
+            {
+                foreach (var line in model.Lines)
+                {
+                    double dx = line.End.X - line.Start.X;
+                    double dy = line.End.Y - line.Start.Y;
+                    double lenSq = dx * dx + dy * dy;
+                    bool match = pass switch
+                    {
+                        0 => lenSq >= t0,
+                        1 => lenSq >= t1 && lenSq < t0,
+                        _ => lenSq < t1
+                    };
+                    if (match) WriteLine(line);
+                }
+            }
+        }
+        else
+        {
+            foreach (var line in model.Lines) WriteLine(line);
         }
         foreach (var vertex in model.Triangles)
         {

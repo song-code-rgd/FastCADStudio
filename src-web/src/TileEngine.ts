@@ -54,7 +54,6 @@ export class TileEngine {
   private readonly inflight = new Set<string>();
   private readonly failed = new Set<string>();
   private readonly queue: PendingTile[] = [];
-  private readonly objectUrls: string[] = [];
 
   private ratio = 1;
   private frame = 0;
@@ -299,7 +298,6 @@ export class TileEngine {
     this.inflight.clear();
     this.failed.clear();
     this.clearCache();
-    while (this.objectUrls.length) URL.revokeObjectURL(this.objectUrls.pop()!);
     if (this.offGl) {
       this.offDrawing?.upload(undefined, this.visible);
       this.offGl.getExtension('WEBGL_lose_context')?.loseContext();

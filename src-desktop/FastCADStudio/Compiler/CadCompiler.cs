@@ -139,6 +139,7 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
             _model.EntityCount++;
             if (entity.IsInvisible) return;
             var appearance = Resolve(entity, parent);
+            int circleSteps = depth == 0 ? CircleSteps : 16;
             switch (entity)
             {
                 case Insert insert:
@@ -149,27 +150,27 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
                     break;
                 case LwPolyline lightweight:
                     AddPolyline(lightweight.Vertices.Select(v => (P(v.Location), v.Bulge)), lightweight.IsClosed,
-                        transform.Then(Ocs(lightweight.Normal, lightweight.Elevation)), appearance);
+                        transform.Then(Ocs(lightweight.Normal, lightweight.Elevation)), appearance, circleSteps);
                     break;
                 case Polyline2D poly:
                     AddPolyline(poly.Vertices.Select(v => (P(v.Location), v.Bulge)), poly.IsClosed,
-                        transform.Then(Ocs(poly.Normal, poly.Elevation)), appearance);
+                        transform.Then(Ocs(poly.Normal, poly.Elevation)), appearance, circleSteps);
                     break;
                 case Polyline3D poly:
-                    AddPolyline(poly.Vertices.Select(v => (P(v.Location), 0d)), poly.IsClosed, transform, appearance);
+                    AddPolyline(poly.Vertices.Select(v => (P(v.Location), 0d)), poly.IsClosed, transform, appearance, circleSteps);
                     break;
                 case Arc arc:
-                    AddCurve(Elliptic(P(arc.Center), new(arc.Radius, 0), new(0, arc.Radius), arc.StartAngle, Sweep(arc.StartAngle, arc.EndAngle)),
+                    AddCurve(Elliptic(P(arc.Center), new(arc.Radius, 0), new(0, arc.Radius), arc.StartAngle, Sweep(arc.StartAngle, arc.EndAngle), circleSteps),
                         transform.Then(Ocs(arc.Normal, arc.Center.Z)), appearance);
                     break;
                 case Circle circle:
-                    AddCurve(Elliptic(P(circle.Center), new(circle.Radius, 0), new(0, circle.Radius), 0, Math.Tau),
+                    AddCurve(Elliptic(P(circle.Center), new(circle.Radius, 0), new(0, circle.Radius), 0, Math.Tau, circleSteps),
                         transform.Then(Ocs(circle.Normal, circle.Center.Z)), appearance);
                     break;
                 case Ellipse ellipse:
                     var minor = XYZ.Cross(ellipse.Normal, ellipse.MajorAxisEndPoint) * ellipse.RadiusRatio;
                     AddCurve(Elliptic(P(ellipse.Center), P(ellipse.MajorAxisEndPoint), P(minor), ellipse.StartParameter,
-                        Sweep(ellipse.StartParameter, ellipse.EndParameter)), transform, appearance);
+                        Sweep(ellipse.StartParameter, ellipse.EndParameter), circleSteps), transform, appearance);
                     break;
                 case Spline spline:
                     AddCurve(SplinePoints(spline), transform, appearance);
@@ -235,8 +236,8 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
             finally { _activeBlocks.Remove(block); }
         }
 
-        private void AddPolyline(IEnumerable<(Point2 Point, double Bulge)> points, bool closed, Affine transform, Appearance appearance) =>
-            AddCurve(PolylinePoints(points, closed), transform, appearance);
+        private void AddPolyline(IEnumerable<(Point2 Point, double Bulge)> points, bool closed, Affine transform, Appearance appearance, int circleSteps = CircleSteps) =>
+            AddCurve(PolylinePoints(points, closed, circleSteps), transform, appearance);
 
         private void AddCurve(IEnumerable<Point2> points, Affine transform, Appearance appearance)
         {
@@ -324,32 +325,32 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
     private static IEnumerable<Point2> HatchEdgePoints(Hatch.BoundaryPath.Edge edge) => edge switch
     {
         Hatch.BoundaryPath.Line line => [P(line.Start), P(line.End)],
-        Hatch.BoundaryPath.Polyline poly => PolylinePoints(poly.Vertices.Zip(poly.Bulges.DefaultIfEmpty(0).Concat(Enumerable.Repeat(0d, poly.Vertices.Count)), (v, bulge) => (P(v), bulge)), poly.IsClosed),
+        Hatch.BoundaryPath.Polyline poly => PolylinePoints(poly.Vertices.Zip(poly.Bulges.DefaultIfEmpty(0).Concat(Enumerable.Repeat(0d, poly.Vertices.Count)), (v, bulge) => (P(v), bulge)), poly.IsClosed, 16),
         Hatch.BoundaryPath.Arc arc => HatchCurve(P(arc.Center), new(arc.Radius, 0), new(0, arc.Radius),
-            arc.StartAngle, arc.EndAngle, arc.CounterClockWise),
+            arc.StartAngle, arc.EndAngle, arc.CounterClockWise, 16),
         Hatch.BoundaryPath.Ellipse ellipse => HatchCurve(P(ellipse.Center), P(ellipse.MajorAxisEndPoint),
             new(-ellipse.MajorAxisEndPoint.Y * ellipse.RadiusRatio, ellipse.MajorAxisEndPoint.X * ellipse.RadiusRatio),
-            ellipse.StartAngle, ellipse.EndAngle, ellipse.CounterClockWise),
+            ellipse.StartAngle, ellipse.EndAngle, ellipse.CounterClockWise, 16),
         Hatch.BoundaryPath.Spline spline => SplinePoints((Spline)spline.ToEntity()),
         _ => []
     };
 
-    private static IEnumerable<Point2> HatchCurve(Point2 center, Point2 major, Point2 minor, double start, double end, bool ccw)
+    private static IEnumerable<Point2> HatchCurve(Point2 center, Point2 major, Point2 minor, double start, double end, bool ccw, int circleSteps = 16)
     {
-        var points = Elliptic(center, major, minor, start, Sweep(start, end));
+        var points = Elliptic(center, major, minor, start, Sweep(start, end), circleSteps);
         return ccw ? points : points.Reverse();
     }
 
     private static IEnumerable<Point2> SplinePoints(Spline spline)
     {
-        int steps = (int)Math.Clamp(spline.ControlPoints.Count * 12L, 48, 4096);
+        int steps = (int)Math.Clamp(spline.ControlPoints.Count * 4L, 12, 256);
         if (spline.ControlPoints.Count == 0 && spline.FitPoints.Count > 1)
             spline.UpdateFromFitPoints();
         if (spline.TryPolygonalVertexes(steps, out var samples)) return samples.Select(P);
         return (spline.FitPoints.Count > 0 ? spline.FitPoints : spline.ControlPoints).Select(P);
     }
 
-    private static IEnumerable<Point2> PolylinePoints(IEnumerable<(Point2 Point, double Bulge)> points, bool closed)
+    private static IEnumerable<Point2> PolylinePoints(IEnumerable<(Point2 Point, double Bulge)> points, bool closed, int circleSteps = CircleSteps)
     {
         using var it = points.GetEnumerator();
         if (!it.MoveNext()) yield break;
@@ -358,14 +359,14 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
         yield return first.Point;
         while (it.MoveNext())
         {
-            foreach (var p in BulgePoints(previous.Point, it.Current.Point, previous.Bulge)) yield return p;
+            foreach (var p in BulgePoints(previous.Point, it.Current.Point, previous.Bulge, circleSteps)) yield return p;
             previous = it.Current;
         }
         if (closed)
-            foreach (var p in BulgePoints(previous.Point, first.Point, previous.Bulge)) yield return p;
+            foreach (var p in BulgePoints(previous.Point, first.Point, previous.Bulge, circleSteps)) yield return p;
     }
 
-    private static IEnumerable<Point2> BulgePoints(Point2 start, Point2 end, double bulge)
+    private static IEnumerable<Point2> BulgePoints(Point2 start, Point2 end, double bulge, int circleSteps = CircleSteps)
     {
         if (start != end && double.IsFinite(bulge) && Math.Abs(bulge) > 1e-10)
         {
@@ -373,7 +374,7 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
             var offset = new Point2(-chord.Y, chord.X) * ((1 / bulge - bulge) / 4);
             var radial = chord * -0.5 - offset;
             double sweep = 4 * Math.Atan(bulge);
-            int steps = Steps(sweep);
+            int steps = Steps(sweep, circleSteps);
             for (int i = 1; i < steps; i++)
             {
                 double angle = sweep * i / steps, s = Math.Sin(angle);
@@ -385,10 +386,10 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
         yield return end;
     }
 
-    private static IEnumerable<Point2> Elliptic(Point2 center, Point2 u, Point2 v, double start, double sweep)
+    private static IEnumerable<Point2> Elliptic(Point2 center, Point2 u, Point2 v, double start, double sweep, int circleSteps = CircleSteps)
     {
         if (!double.IsFinite(sweep) || !double.IsFinite(start)) yield break;
-        int steps = Steps(sweep);
+        int steps = Steps(sweep, circleSteps);
         for (int i = 0; i <= steps; i++)
         {
             double angle = start + sweep * i / steps;
@@ -396,7 +397,7 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
         }
     }
 
-    private static int Steps(double sweep) => Math.Max(1, (int)Math.Ceiling(Math.Abs(sweep) / Math.Tau * CircleSteps));
+    private static int Steps(double sweep, int circleSteps = CircleSteps) => Math.Max(1, (int)Math.Ceiling(Math.Abs(sweep) / Math.Tau * circleSteps));
 
     private static double Sweep(double start, double end)
     {

@@ -79,6 +79,7 @@ public sealed class HistoryRepository
         using var transaction = connection.BeginTransaction();
         RecoverFiles(connection, transaction, _models, ".fcad");
         RecoverFiles(connection, transaction, _thumbs, ".webp");
+        CleanupTempTileDirectories(_tiles);
         transaction.Commit();
     }
 
@@ -427,6 +428,12 @@ public sealed class HistoryRepository
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    private static void CleanupTempTileDirectories(string tilesRoot)
+    {
+        foreach (var dir in Directory.EnumerateDirectories(tilesRoot, "*.tmp-*"))
+            TryDeleteDirectory(dir);
     }
 
     private HistoryItem? FindByHash(SqliteConnection connection, SqliteTransaction transaction, string hash) =>

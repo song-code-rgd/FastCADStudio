@@ -1,7 +1,7 @@
 import { cssColor, type FcadModel, type Label } from './fcadLoader';
 import { Camera, type ViewState } from './Camera';
 import { EndpointIndex } from './EndpointIndex';
-import { GlDrawing } from './GlDrawing';
+import { GlDrawing, MEGA_THRESHOLD } from './GlDrawing';
 
 interface RenderLabel extends Label { rows: string[]; colorCss: string; radius: number }
 const LABEL_FONT = '100px "Segoe UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
@@ -15,6 +15,8 @@ export class WebGL2Engine {
   private ratio = 1;
   private frame = 0;
   private geometryDirty = false;
+  private needCrisp = false;
+  private lastDrawCalls = 0;
   private lastFrame = 0;
   private fps = 0;
   private hudTimer = 0;
@@ -76,6 +78,12 @@ export class WebGL2Engine {
       return { ...label, rows, colorCss: cssColor(label.color), radius: Math.hypot(columns, rows.length * 1.2) * label.height };
     });
     this.drawing.upload(model, this.visible);
+    if (!this.snap && model.lineCount > 200_000) {
+      model.lineBytes = new Uint8Array(0);
+      model.lineFloats = new Float32Array(0);
+      model.lineWords = new Uint32Array(0);
+      model.triangleBytes = new Uint8Array(0);
+    }
     this.resize();
     if (state && state.camZoom > 0) this.camera.reset(state.camX, state.camY, state.camZoom);
     else this.camera.fit(model.bbox, false);
@@ -86,6 +94,8 @@ export class WebGL2Engine {
     this.firstRender = undefined;
     this.endpoints = undefined;
     this.labels = [];
+    this.needCrisp = false;
+    this.lastDrawCalls = 0;
     this.camera.width = 0;
     this.camera.height = 0;
     this.camera.reset(0, 0, 1);
@@ -124,7 +134,8 @@ export class WebGL2Engine {
 
   setSnap(enabled: boolean): void {
     this.snap = enabled;
-    if (enabled && this.model && !this.endpoints) this.endpoints = new EndpointIndex(this.model);
+    if (enabled && this.model && !this.endpoints && this.model.lineFloats.length > 0)
+      this.endpoints = new EndpointIndex(this.model);
     else if (!enabled) {
       this.endpoints = undefined;
       this.snapped = false;
@@ -179,13 +190,45 @@ export class WebGL2Engine {
     if (!model) return;
     const elapsed = now - this.lastFrame;
     const changed = this.camera.update(elapsed > 150 ? 16.7 : Math.min(elapsed, 48));
-    if (this.geometryDirty || changed) {
+    const interactive = this.camera.dragging || this.camera.moving;
+    const isMega = model.lineCount > MEGA_THRESHOLD;
+
+    if (isMega) {
+      if (interactive) {
+        this.fps = elapsed < 150 ? this.fps * 0.82 + 180 / Math.max(1, elapsed) : 0;
+        this.lastFrame = now;
+        this.drawing.cancelRefining();
+        this.geometryDirty = true;
+        if (this.drawing.canSnapshot()) {
+          this.drawing.blitSnapshot(this.camera.x, this.camera.y, this.camera.zoom,
+            this.canvas.width, this.canvas.height, this.ratio);
+          this.lastDrawCalls = 1;
+        } else {
+          this.lastDrawCalls = this.drawing.beginProgressive(model, this.camera.x, this.camera.y, this.camera.zoom,
+            this.canvas.width, this.canvas.height, this.ratio);
+        }
+      } else if (this.geometryDirty || changed || !this.drawing.canSnapshot()) {
+        this.fps = elapsed < 150 ? this.fps * 0.82 + 180 / Math.max(1, elapsed) : 0;
+        this.lastFrame = now;
+        this.geometryDirty = false;
+        this.lastDrawCalls = this.drawing.beginProgressive(model, this.camera.x, this.camera.y, this.camera.zoom,
+          this.canvas.width, this.canvas.height, this.ratio);
+      } else if (this.drawing.isRefining()) {
+        this.fps = elapsed < 150 ? this.fps * 0.82 + 180 / Math.max(1, elapsed) : 0;
+        this.lastFrame = now;
+        this.lastDrawCalls = this.drawing.stepProgressive(this.camera.x, this.camera.y, this.camera.zoom,
+          this.canvas.width, this.canvas.height, this.ratio);
+      }
+    } else if (this.geometryDirty || changed || (this.needCrisp && !interactive)) {
       this.fps = elapsed < 150 ? this.fps * 0.82 + 180 / Math.max(1, elapsed) : 0;
       this.lastFrame = now;
       this.geometryDirty = false;
+      this.needCrisp = interactive;
       this.drawing.render(model, this.camera.x, this.camera.y, this.camera.zoom,
-        this.canvas.width, this.canvas.height, this.ratio);
+        this.canvas.width, this.canvas.height, this.ratio, interactive ? 1.0 : 0.0);
+      this.lastDrawCalls = Number(Boolean(model.lineCount)) + Number(Boolean(model.triVertexCount));
     }
+
     this.updateCursor();
     this.renderOverlay();
 
@@ -196,7 +239,9 @@ export class WebGL2Engine {
     }
     if (this.onReadout && !this.readoutTimer) this.readoutTimer = window.setTimeout(this.reportCursor, 0);
     if (this.debug && !this.hudTimer) this.hudTimer = window.setTimeout(this.reportHud, 180);
-    if (this.camera.moving) this.invalidate(false);
+    if (this.camera.moving || (isMega && !interactive && this.drawing.isRefining()) || (!isMega && this.needCrisp && !interactive)) {
+      this.invalidate(false);
+    }
   };
 
   private renderOverlay(): void {
@@ -284,7 +329,9 @@ export class WebGL2Engine {
     this.hudTimer = 0;
     if (!this.debug || !this.model) return;
     const elapsed = performance.now() - this.lastFrame;
-    this.onHud?.(elapsed < 150 ? this.fps : 0, Number(Boolean(this.model.lineCount)) + Number(Boolean(this.model.triVertexCount)));
-    if (elapsed < 150 && this.camera.moving) this.hudTimer = window.setTimeout(this.reportHud, 180);
+    const calls = this.lastDrawCalls || (Number(Boolean(this.model.lineCount)) + Number(Boolean(this.model.triVertexCount)));
+    this.onHud?.(elapsed < 150 ? this.fps : 0, calls);
+    if (elapsed < 150 && (this.camera.moving || this.drawing.isRefining()))
+      this.hudTimer = window.setTimeout(this.reportHud, 180);
   };
 }
