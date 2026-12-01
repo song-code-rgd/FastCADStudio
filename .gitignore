@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/node_modules/
+**/dist/
+**/data/
+**/TestResults/
+src-desktop/FastCADStudio/web/
+src-desktop/FastCADStudio/Templates/viewer-standalone.html
+/.build/
+/.codex-last-message.md

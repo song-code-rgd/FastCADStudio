@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FastCADStudio · 极速 CAD 看图与转换工具</title>
+</head>
+<body>
+  <div class="workspace">
+    <section id="library" class="library">
+      <header class="appbar">
+        <div class="brand"><span class="brand-icon" aria-hidden="true"></span>FastCADStudio · 极速 CAD</div>
+        <button id="open-top" class="button quiet" title="打开 CAD 图纸 (Ctrl+O)">打开 DWG / DXF <kbd>Ctrl+O</kbd></button>
+      </header>
+
+      <main class="library-main">
+        <section id="drop-zone" class="drop-zone" aria-labelledby="import-heading">
+          <div class="import-copy">
+            <h1 id="import-heading">打开 CAD 图纸</h1>
+            <p>将 DWG、DXF 图纸或瓦片包清单 tilemap.json 拖放到此处，或点击下方按钮选择打开。</p>
+            <div class="actions">
+              <button id="open-file" class="button primary">打开 DWG / DXF</button>
+              <button id="open-tiles" class="button secondary">打开瓦片包</button>
+              <button id="benchmark" class="button secondary">生成 20 万线基准图</button>
+            </div>
+          </div>
+          <div class="drawing-mark" aria-hidden="true">
+            <svg viewBox="0 0 420 240" fill="none">
+              <path d="M35 200H384M35 194v12m349-12v12M86 35v156m232-156v156M82 46h240M86 42v8m232-8v8" class="guides"/>
+              <path d="M86 74h232v94H86zM110 74v94m72-94v94m73-94v94m38-94v94M86 99h232M86 143h232" class="solid"/>
+              <path d="M134 109h36v25h-36zM194 109h49v25h-49zM267 109h15v25h-15zM100 120h-7m218 0h-12M61 121h284m-143-62v125" class="details"/>
+              <circle cx="86" cy="74" r="3"/><circle cx="318" cy="168" r="3"/>
+              <path d="M35 187v-16m0 16h16m333-125v16m0-16h-16" class="guides"/>
+            </svg>
+          </div>
+        </section>
+
+        <section class="history" aria-labelledby="history-heading">
+          <div class="history-header">
+            <div><h2 id="history-heading">历史图纸库</h2><p id="storage" class="storage" aria-live="polite"></p></div>
+            <label class="search"><span class="search-icon" aria-hidden="true"></span><input id="search" type="search" placeholder="搜索图纸名称、备注或标签" aria-label="搜索历史图纸"></label>
+          </div>
+          <div id="history-grid" class="history-grid" aria-busy="true"></div>
+          <p id="history-empty" class="empty">正在加载历史图纸…</p>
+        </section>
+      </main>
+    </section>
+
+    <main id="viewer" class="viewer" hidden>
+      <div class="viewport">
+        <canvas id="drawing" aria-label="CAD 矢量画布，支持拖拽平移与滚轮缩放"></canvas>
+        <canvas id="overlay" aria-hidden="true"></canvas>
+        <canvas id="tile-canvas" aria-label="CAD 金字塔瓦片画布，支持拖拽平移与滚轮缩放" hidden></canvas>
+      </div>
+      <div class="viewer-chrome">
+        <header class="viewer-top">
+          <div class="drawing-heading">
+            <button id="back" class="button quiet" data-desktop>返回历史库</button>
+            <h1 id="drawing-title">CAD 看图器</h1>
+          </div>
+          <div class="tools" role="group" aria-label="看图工具栏">
+            <button id="history-toggle" class="button quiet" aria-expanded="false" aria-controls="history-drawer" data-desktop>历史记录</button>
+            <button id="fit" class="button quiet" title="自适应全图显示 (快捷键 F)">适应视图</button>
+            <button id="tile-mode" class="button quiet" aria-pressed="false" title="在 GPU 矢量渲染与金字塔瓦片渲染之间切换">瓦片模式</button>
+            <button id="tile-grid" class="button quiet" aria-pressed="false" hidden>瓦片网格</button>
+            <button id="build-tiles" class="button quiet" data-desktop hidden title="将当前图纸预切为多级 PNG 金字塔瓦片缓存">生成静态瓦片</button>
+            <button id="measure" class="button quiet" aria-pressed="false">测距</button>
+            <button id="snap" class="button quiet" aria-pressed="false">端点捕捉</button>
+            <button id="debug" class="button quiet" aria-pressed="false">性能面板</button>
+            <button id="layer-toggle" class="button quiet" aria-expanded="false" aria-controls="layer-drawer">图层<span data-desktop>与备注</span></button>
+            <button id="export" class="button secondary" data-desktop>导出网页版</button>
+            <button id="choose-model" class="button secondary" data-standalone hidden>选择 FCAD 文件</button>
+            <button id="choose-tile-folder" class="button secondary" data-standalone hidden>选择瓦片文件夹</button>
+          </div>
+        </header>
+
+        <aside id="history-drawer" class="drawer drawer-left" data-desktop hidden>
+          <header><h2>历史图纸</h2><button id="history-close" class="button quiet" aria-label="关闭历史抽屉">关闭</button></header>
+          <label class="drawer-search"><input id="drawer-search" type="search" placeholder="搜索历史图纸" aria-label="在抽屉中搜索图纸"></label>
+          <div id="drawer-items" class="drawer-items"></div>
+        </aside>
+        <aside id="layer-drawer" class="drawer drawer-right" hidden>
+          <header><h2>图层<span data-desktop>与备注</span></h2><button id="layers-close" class="button quiet" aria-label="关闭图层抽屉">关闭</button></header>
+          <section id="meta-fields" class="drawer-section" data-desktop>
+            <label>显示标题<input id="meta-title" autocomplete="off"></label>
+            <label>标签<input id="meta-tags" autocomplete="off" placeholder="多个标签请用逗号分隔"></label>
+            <label>备注<textarea id="meta-remark" rows="3" placeholder="输入图纸备注，自动保存…"></textarea></label>
+            <output id="meta-status" aria-live="polite"></output>
+          </section>
+          <section class="drawer-section">
+            <div class="layer-heading"><h3>图纸图层</h3><span id="layer-count"></span></div>
+            <div id="layers"></div>
+          </section>
+        </aside>
+        <pre id="hud" class="hud" hidden></pre>
+      </div>
+      <div id="viewer-message" class="viewer-message" role="status" hidden></div>
+      <footer class="statusbar"><span id="view-hint">左键拖拽平移 · 滚轮缩放</span><span id="readout"></span></footer>
+      <input id="standalone-file" type="file" accept=".fcad" hidden>
+      <input id="standalone-tile-folder" type="file" webkitdirectory multiple hidden>
+    </main>
+  </div>
+  <div id="notice" class="notice" role="status" hidden></div>
+
+  <dialog id="conflict" class="modal">
+    <form method="dialog">
+      <h2>原图纸文件已更新</h2>
+      <p id="conflict-copy"></p>
+      <div class="modal-actions">
+        <button class="button quiet" value="cancel">取消</button>
+        <button class="button secondary" value="saveAsNew">另存为新版本历史</button>
+        <button class="button primary" value="updateExisting">更新现有记录（保留备注）</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="export-dialog" class="modal">
+    <form method="dialog">
+      <h2>导出网页版</h2>
+      <p>可导出单文件 HTML、普通网页文件夹，或支持超大图纸秒开的金字塔瓦片网页包。</p>
+      <div class="modal-actions">
+        <button class="button quiet" value="cancel">取消</button>
+        <button class="button secondary" value="folder">导出网页文件夹</button>
+        <button class="button secondary" value="tiles">导出金字塔瓦片包</button>
+        <button class="button primary" value="singleHtml">导出单文件 HTML</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="delete-dialog" class="modal">
+    <form method="dialog">
+      <h2>确认从历史库删除？</h2>
+      <p id="delete-copy"></p>
+      <div class="modal-actions">
+        <button class="button secondary" value="cancel" autofocus>取消</button>
+        <button class="button danger" value="delete">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
