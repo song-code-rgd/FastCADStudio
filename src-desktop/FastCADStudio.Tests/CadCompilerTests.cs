@@ -173,4 +173,39 @@ public sealed class CadCompilerTests
             """ + "\n", Encoding.GetEncoding(936));
         Assert.Equal("管道 ±", Assert.Single(new CadCompiler().Compile(path).Texts).Text);
     }
+
+    [Fact]
+    public void PeriodicRationalSplineDoesNotEmitOriginSpike()
+    {
+        using var folder = new TestDirectory();
+        var document = new CadDocument();
+        var spline = new Spline
+        {
+            Degree = 3,
+            Flags = SplineFlags.Closed | SplineFlags.Periodic | SplineFlags.Rational
+        };
+        const double cx = 60000.0, cy = -4000.0, r = 10.0;
+        for (int i = 0; i < 8; i++)
+        {
+            double a = i * Math.Tau / 8.0;
+            spline.ControlPoints.Add(new(cx + r * Math.Cos(a), cy + r * Math.Sin(a), 0));
+            spline.Weights.Add(i % 2 == 0 ? 1.0 : 0.85);
+        }
+        foreach (double k in new[] { 0d, 0d, 0d, 0d, 1d, 2d, 3d, 4d, 5d, 5d, 5d, 5d })
+            spline.Knots.Add(k);
+
+        document.Entities.Add(spline);
+        var path = folder.File("periodic_spline.dxf");
+        DxfWriter.Write(path, document, false);
+
+        var model = new CadCompiler().Compile(path);
+        Assert.NotEmpty(model.Lines);
+        Assert.All(model.Lines, line =>
+        {
+            Assert.InRange(line.Start.X, cx - 20, cx + 20);
+            Assert.InRange(line.Start.Y, cy - 20, cy + 20);
+            Assert.InRange(line.End.X, cx - 20, cx + 20);
+            Assert.InRange(line.End.Y, cy - 20, cy + 20);
+        });
+    }
 }

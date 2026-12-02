@@ -1,5 +1,7 @@
+using System.Collections;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using ACadSharp;
@@ -28,7 +30,7 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
             document = Path.GetExtension(path).ToLowerInvariant() switch
             {
                 ".dxf" => DxfReader.Read(path),
-                ".dwg" => DwgReader.Read(path),
+                ".dwg" => ReadDwgWithRecovery(path),
                 _ => throw new NotSupportedException("请选择 DWG 或 DXF 格式的 CAD 图纸。")
             };
         }
@@ -47,6 +49,82 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
         var model = new Extraction().Run(document);
         model.ParseMs = timer.Elapsed.TotalMilliseconds;
         return model;
+    }
+
+    private static CadDocument ReadDwgWithRecovery(string path)
+    {
+        try
+        {
+            return DwgReader.Read(path);
+        }
+        catch (Exception firstError) when (firstError is not OutOfMemoryException)
+        {
+            using var reader = new DwgReader(path);
+            reader.Configuration.Failsafe = true;
+            try
+            {
+                return reader.Read();
+            }
+            catch (ArgumentException)
+            {
+                var recovered = TryRecoverDocumentBuilder(reader);
+                if (recovered is not null && (recovered.Entities.Count > 0 || recovered.BlockRecords.Count > 0))
+                    return recovered;
+                throw;
+            }
+        }
+    }
+
+    private static CadDocument? TryRecoverDocumentBuilder(DwgReader reader)
+    {
+        var builder = typeof(DwgReader).GetField("_builder", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(reader);
+        if (builder is null) return null;
+
+        var builderType = builder.GetType();
+        if (builderType.GetProperty("DocumentToBuild")?.GetValue(builder) is not CadDocument document)
+            return null;
+
+        if (builderType.GetProperty("BlockRecordTemplates")?.GetValue(builder) is IEnumerable blockTemplates)
+        {
+            foreach (var template in blockTemplates)
+            {
+                var buildMethod = template?.GetType().GetMethod("build", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (buildMethod is null) continue;
+                try { buildMethod.Invoke(template, [builder]); }
+                catch { }
+            }
+        }
+
+        var cadEntityTemplateType = typeof(DwgReader).Assembly.GetType("ACadSharp.IO.Templates.CadEntityTemplate");
+        var templatesMap = builderType.BaseType?.GetField("templatesMap", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(builder) as IDictionary;
+        if (cadEntityTemplateType is not null && templatesMap is not null)
+        {
+            foreach (DictionaryEntry entry in templatesMap)
+            {
+                var template = entry.Value;
+                if (template is null) continue;
+                var type = template.GetType();
+                if (type != cadEntityTemplateType && !type.IsSubclassOf(cadEntityTemplateType)) continue;
+                var buildMethod = type.GetMethod("build", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (buildMethod is null) continue;
+                try { buildMethod.Invoke(template, [builder]); }
+                catch { }
+            }
+        }
+
+        if (builderType.GetProperty("ModelSpaceEntities")?.GetValue(builder) is IEnumerable<Entity> modelSpaceEntities)
+        {
+            foreach (var entity in modelSpaceEntities)
+            {
+                if (entity.Owner is null)
+                {
+                    try { document.Entities.Add(entity); }
+                    catch { }
+                }
+            }
+        }
+
+        return document;
     }
 
     private static CadDocument ConvertWithOda(string source, string executable)
@@ -343,11 +421,125 @@ public sealed partial class CadCompiler(string? odaExecutable = null)
 
     private static IEnumerable<Point2> SplinePoints(Spline spline)
     {
-        int steps = (int)Math.Clamp(spline.ControlPoints.Count * 4L, 12, 256);
         if (spline.ControlPoints.Count == 0 && spline.FitPoints.Count > 1)
             spline.UpdateFromFitPoints();
-        if (spline.TryPolygonalVertexes(steps, out var samples)) return samples.Select(P);
-        return (spline.FitPoints.Count > 0 ? spline.FitPoints : spline.ControlPoints).Select(P);
+
+        var control = spline.ControlPoints;
+        var knots = spline.Knots;
+        int degree = spline.Degree;
+        if (degree is >= 1 and <= 16 && control.Count >= degree + 1 && knots.Count == control.Count + degree + 1)
+        {
+            var evaluated = EvaluateNurbs(spline, degree, control, knots);
+            if (evaluated.Count >= 2) return evaluated;
+        }
+
+        int steps = (int)Math.Clamp(control.Count * 4L, 12, 256);
+        if (spline.TryPolygonalVertexes(steps, out var samples))
+        {
+            bool controlAwayFromOrigin = control.Count > 0 && control.All(c => Math.Abs(c.X) > 1 || Math.Abs(c.Y) > 1);
+            var filtered = new List<Point2>(samples.Count);
+            foreach (var sample in samples)
+            {
+                if (controlAwayFromOrigin && sample.X == 0 && sample.Y == 0) continue;
+                filtered.Add(P(sample));
+            }
+            if (filtered.Count >= 2) return filtered;
+        }
+
+        return (spline.FitPoints.Count > 0 ? spline.FitPoints : control).Select(P);
+    }
+
+    private static List<Point2> EvaluateNurbs(Spline spline, int degree, IList<XYZ> control, IList<double> knots)
+    {
+        int n = control.Count - 1;
+        double uStart = knots[degree];
+        double uEnd = knots[knots.Count - 1 - degree];
+        if (!double.IsFinite(uStart) || !double.IsFinite(uEnd) || uEnd <= uStart) return [];
+
+        bool isRational = spline.Weights.Count == control.Count;
+        bool startClamped = Math.Abs(knots[0] - knots[degree]) <= 1e-12;
+        bool endClamped = Math.Abs(knots[n + 1] - knots[knots.Count - 1]) <= 1e-12;
+        int steps = (int)Math.Clamp(control.Count * 4L, 12, 256);
+        var result = new List<Point2>(steps + 2);
+
+        Span<double> left = stackalloc double[degree + 1];
+        Span<double> right = stackalloc double[degree + 1];
+        Span<double> basis = stackalloc double[degree + 1];
+
+        for (int s = 0; s <= steps; s++)
+        {
+            if (s == 0 && startClamped)
+            {
+                result.Add(P(control[0]));
+                continue;
+            }
+            if (s == steps && endClamped)
+            {
+                result.Add(P(control[n]));
+                continue;
+            }
+
+            double u = s == steps ? uEnd : uStart + (uEnd - uStart) * s / steps;
+            int span;
+            if (u >= knots[n + 1])
+            {
+                int k = n;
+                while (k > degree && knots[k] >= knots[n + 1]) k--;
+                span = k;
+            }
+            else if (u <= knots[degree])
+            {
+                span = degree;
+            }
+            else
+            {
+                int low = degree, high = n + 1, mid = (low + high) / 2;
+                while (u < knots[mid] || u >= knots[mid + 1])
+                {
+                    if (u < knots[mid]) high = mid;
+                    else low = mid;
+                    mid = (low + high) / 2;
+                }
+                span = mid;
+            }
+
+            basis[0] = 1.0;
+            for (int j = 1; j <= degree; j++)
+            {
+                left[j] = u - knots[span + 1 - j];
+                right[j] = knots[span + j] - u;
+                double saved = 0.0;
+                for (int r = 0; r < j; r++)
+                {
+                    double denom = right[r + 1] + left[j - r];
+                    double temp = Math.Abs(denom) > 1e-14 ? basis[r] / denom : 0.0;
+                    basis[r] = saved + right[r + 1] * temp;
+                    saved = left[j - r] * temp;
+                }
+                basis[j] = saved;
+            }
+
+            double sx = 0.0, sy = 0.0, sw = 0.0;
+            for (int i = 0; i <= degree; i++)
+            {
+                int idx = span - degree + i;
+                double w = isRational ? spline.Weights[idx] : 1.0;
+                double bw = basis[i] * w;
+                sx += bw * control[idx].X;
+                sy += bw * control[idx].Y;
+                sw += bw;
+            }
+            if (Math.Abs(sw) > 1e-14 && double.IsFinite(sx) && double.IsFinite(sy))
+                result.Add(new(sx / sw, sy / sw));
+        }
+
+        if ((spline.Flags.HasFlag(SplineFlags.Closed) || spline.Flags.HasFlag(SplineFlags.Periodic))
+            && result.Count > 2 && (result[0] - result[^1]).Length > 1e-6)
+        {
+            result.Add(result[0]);
+        }
+
+        return result;
     }
 
     private static IEnumerable<Point2> PolylinePoints(IEnumerable<(Point2 Point, double Bulge)> points, bool closed, int circleSteps = CircleSteps)
